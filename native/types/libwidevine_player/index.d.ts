@@ -44,6 +44,21 @@ export const cdmSetServerCertificate: (storageDir: string, certB64: string) => s
 export const cdmCreateSessionAndChallenge: (storageDir: string, psshB64: string) => string;
 export const cdmUpdateSession: (storageDir: string, sessionId: string, respB64: string) => string;
 export const cdmCloseSession: (sessionId: string) => boolean;
+/**
+ * Receives CDM messages that arrive after the initial challenge, mainly license renewals.
+ * Send challengeB64 to the license server, then pass the reply to cdmUpdateSession().
+ * messageType: 0 = request, 1 = renewal, 2 = release, 3 = individualization.
+ * One process-wide callback; setting a new one replaces the previous one, null removes it.
+ */
+export const cdmSetMessageCallback: (
+  cb: ((sessionId: string, messageType: number, challengeB64: string) => void) | null
+) => void;
+/**
+ * Reports the actual display topology used to answer the CDM's output protection queries.
+ * 0 = unknown (default, queries fail), 1 = built-in panel only,
+ * 2 = external / mirrored / cast / captured output. HDCP is never claimed.
+ */
+export const cdmSetOutputState: (state: number) => void;
 
 export const createPlayer: (config: WidevinePlayerConfig) => number;
 export const setEventCallback: (playerId: number, cb: (() => void) | null) => void;

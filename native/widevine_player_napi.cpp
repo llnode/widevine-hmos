@@ -304,12 +304,12 @@ public:
         targetSeekUs_.store(targetUs, std::memory_order_release);
         positionUs_.store(targetUs, std::memory_order_release);
         seeking_.store(true, std::memory_order_release);
-        completed_.store(false, std::memory_order_release);
-        videoGen_.fetch_add(1, std::memory_order_acq_rel);
+        const bool wasCompleted = AdvanceVideoGen();
         audioGen_.fetch_add(1, std::memory_order_acq_rel);
         CancelActiveRequests();
         ClearVideoQueues();
         audioEngine_.Flush(targetUs);
+        if (wasCompleted) ResumeAudioAfterCompletion();
         WakeAll();
         NotifyJs();
     }
@@ -327,9 +327,10 @@ public:
         }
         targetSeekUs_.store(curUs, std::memory_order_release);
         seeking_.store(true, std::memory_order_release);
-        videoGen_.fetch_add(1, std::memory_order_acq_rel);
+        const bool wasCompleted = AdvanceVideoGen();
         CancelVideoRequest();
         ClearVideoQueues();
+        if (wasCompleted) ResumeAudioAfterCompletion();
         WakeAll();
         NotifyJs();
     }
@@ -400,11 +401,11 @@ public:
     PollSnapshot Poll() {
         PollSnapshot s;
         s.started = started_.load(std::memory_order_acquire);
-        s.playing = playing_.load(std::memory_order_acquire) && s.started && !completed_.load(std::memory_order_acquire);
+        s.playing = playing_.load(std::memory_order_acquire) && s.started && !IsCompleted();
         s.paused = !playing_.load(std::memory_order_acquire);
         s.buffering = buffering_.load(std::memory_order_acquire);
         s.seeking = seeking_.load(std::memory_order_acquire);
-        s.completed = completed_.load(std::memory_order_acquire);
+        s.completed = IsCompleted();
         s.positionSec = positionUs_.load(std::memory_order_acquire) / 1000000.0;
         s.durationSec = durationUs_.load(std::memory_order_acquire) / 1000000.0;
         s.bufferedSec = bufferedUs_.load(std::memory_order_acquire) / 1000000.0;
@@ -423,6 +424,40 @@ public:
     }
 
 private:
+    // EOS / completion are recorded as the video generation they belong to, so a seek or track
+    // switch invalidates them at once and stale worker threads cannot re-raise them.
+    bool IsCompleted() const {
+        return completedGen_.load(std::memory_order_acquire) == videoGen_.load(std::memory_order_acquire);
+    }
+    bool IsVideoFetchEos() const {
+        return videoEosGen_.load(std::memory_order_acquire) == videoGen_.load(std::memory_order_acquire);
+    }
+
+    // Starts a new video generation; returns whether playback had completed.
+    bool AdvanceVideoGen() {
+        std::lock_guard<std::mutex> lk(completionMu_);
+        const bool wasCompleted = IsCompleted();
+        videoGen_.fetch_add(1, std::memory_order_acq_rel);
+        return wasCompleted;
+    }
+
+    // Completion pauses the audio engine without touching playing_; undo that on replay.
+    void ResumeAudioAfterCompletion() {
+        audioEngine_.SetPlaying(playing_.load(std::memory_order_acquire));
+    }
+
+    // Render thread: marks the current generation completed once its decoder has drained.
+    void CompleteIfDrained() {
+        {
+            std::lock_guard<std::mutex> lk(completionMu_);
+            const uint64_t gen = videoGen_.load(std::memory_order_acquire);
+            if (decodeEosGen_.load(std::memory_order_acquire) != gen || IsCompleted()) return;
+            completedGen_.store(gen, std::memory_order_release);
+            audioEngine_.SetPlaying(false);
+        }
+        NotifyJs();
+    }
+
     void NotifyJs() {
         if (stopping_.load(std::memory_order_acquire)) return;
         if (notifyQueued_.exchange(true, std::memory_order_acq_rel)) return;
@@ -554,11 +589,10 @@ private:
                 curGen = latestGen;
                 nextSegIdx = FindSegmentForTimeUs(vInit.segments, targetSeekUs_.load(std::memory_order_acquire));
                 if (nextSegIdx < 0) nextSegIdx = 0;
-                videoEos_.store(false, std::memory_order_release);
             }
 
             if (nextSegIdx >= static_cast<int>(vInit.segments.size())) {
-                videoEos_.store(true, std::memory_order_release);
+                videoEosGen_.store(curGen, std::memory_order_release);
                 segCv_.notify_all();
                 std::unique_lock<std::mutex> lk(segMu_);
                 segCv_.wait_for(lk, std::chrono::milliseconds(100), [&] {
@@ -628,28 +662,33 @@ private:
             {
                 std::unique_lock<std::mutex> lk(segMu_);
                 if (segQueue_.empty()) {
-                    if (videoEos_.load(std::memory_order_acquire)) {
-                        // Drain remaining frames from CDM decoder on EOS
-                        lk.unlock();
-                        if (decoderReady) {
-                            for (int d = 0; d < 24 && !stopping_.load(std::memory_order_acquire); ++d) {
-                                cdm::InputBuffer_2 eos{};
-                                eos.data = nullptr;
-                                eos.data_size = 0;
-                                eos.encryption_scheme = cdm::EncryptionScheme::kUnencrypted;
-                                auto vf = std::make_unique<WvVideoFrame>();
-                                if (WvCdmManager::Instance().DecryptAndDecode(eos, *vf) == cdm::kSuccess) {
-                                    PushDecodedFrame(std::move(vf), curGen);
-                                } else {
-                                    break;
+                    const uint64_t eosGen = videoGen_.load(std::memory_order_acquire);
+                    if (videoEosGen_.load(std::memory_order_acquire) == eosGen) {
+                        if (decodeEosGen_.load(std::memory_order_acquire) != eosGen) {
+                            // Drain remaining frames from CDM decoder once per generation on EOS
+                            lk.unlock();
+                            if (decoderReady) {
+                                for (int d = 0; d < 24 && !stopping_.load(std::memory_order_acquire); ++d) {
+                                    cdm::InputBuffer_2 eos{};
+                                    eos.data = nullptr;
+                                    eos.data_size = 0;
+                                    eos.encryption_scheme = cdm::EncryptionScheme::kUnencrypted;
+                                    auto vf = std::make_unique<WvVideoFrame>();
+                                    if (WvCdmManager::Instance().DecryptAndDecode(eos, *vf) == cdm::kSuccess) {
+                                        PushDecodedFrame(std::move(vf), curGen);
+                                    } else {
+                                        break;
+                                    }
                                 }
                             }
+                            decodeEosGen_.store(eosGen, std::memory_order_release);
+                            renderCv_.notify_all();
+                            lk.lock();
                         }
-                        decodeEos_.store(true, std::memory_order_release);
-                        renderCv_.notify_all();
-                        std::unique_lock<std::mutex> lk2(segMu_);
-                        segCv_.wait_for(lk2, std::chrono::milliseconds(100), [&] {
-                            return stopping_.load(std::memory_order_acquire) || !segQueue_.empty();
+                        segCv_.wait_for(lk, std::chrono::milliseconds(100), [&] {
+                            return stopping_.load(std::memory_order_acquire) ||
+                                   !segQueue_.empty() ||
+                                   videoGen_.load(std::memory_order_acquire) != eosGen;
                         });
                         continue;
                     }
@@ -657,7 +696,7 @@ private:
                     segCv_.wait(lk, [&] {
                         return stopping_.load(std::memory_order_acquire) ||
                                !segQueue_.empty() ||
-                               videoEos_.load(std::memory_order_acquire);
+                               IsVideoFetchEos();
                     });
                     if (stopping_.load(std::memory_order_acquire)) break;
                     if (segQueue_.empty()) continue;
@@ -696,12 +735,10 @@ private:
                 curH = cfgH;
                 curGen = seg.gen;
                 skipBeforeUs = targetSeekUs_.load(std::memory_order_acquire);
-                decodeEos_.store(false, std::memory_order_release);
             } else if (seg.gen != curGen) {
                 WvCdmManager::Instance().ResetVideoDecoder();
                 curGen = seg.gen;
                 skipBeforeUs = targetSeekUs_.load(std::memory_order_acquire);
-                decodeEos_.store(false, std::memory_order_release);
             }
 
             for (const auto& pkt : seg.packets) {
@@ -941,12 +978,7 @@ private:
             }
 
             if (!hasFrame) {
-                if (decodeEos_.load(std::memory_order_acquire) && started_.load(std::memory_order_acquire)) {
-                    if (!completed_.exchange(true, std::memory_order_acq_rel)) {
-                        audioEngine_.SetPlaying(false);
-                        NotifyJs();
-                    }
-                }
+                if (started_.load(std::memory_order_acquire)) CompleteIfDrained();
                 std::unique_lock<std::mutex> lk(renderMu_);
                 renderCv_.wait_for(lk, std::chrono::milliseconds(15), [&] {
                     if (stopping_.load(std::memory_order_acquire)) return true;
@@ -1051,9 +1083,10 @@ private:
     std::atomic<bool> started_{false};
     std::atomic<bool> buffering_{true};
     std::atomic<bool> seeking_{false};
-    std::atomic<bool> completed_{false};
-    std::atomic<bool> videoEos_{false};
-    std::atomic<bool> decodeEos_{false};
+    std::mutex completionMu_;  // Serializes generation changes with completion
+    std::atomic<uint64_t> completedGen_{0};
+    std::atomic<uint64_t> videoEosGen_{0};
+    std::atomic<uint64_t> decodeEosGen_{0};
     std::atomic<bool> audioReady_{false};
 
     std::atomic<uint64_t> videoGen_{1};
@@ -1235,6 +1268,64 @@ napi_value NapiCdmCloseSession(napi_env env, napi_callback_info info) {
     if (argc >= 1) WvCdmManager::Instance().CloseSession(GetStr(env, args[0]));
     napi_value v = nullptr;
     napi_get_boolean(env, true, &v);
+    return v;
+}
+
+// Payload is owned by the queue entry, so it stays valid whatever happens to the session.
+void CdmMessageCallJs(napi_env env, napi_value cb, void*, void* data) {
+    std::unique_ptr<SessionMessage> msg(static_cast<SessionMessage*>(data));
+    if (!env || !cb || !msg) return;
+    napi_value undef = nullptr;
+    napi_get_undefined(env, &undef);
+    napi_value argv[3] = {MakeStr(env, msg->sessionId), nullptr,
+                          MakeStr(env, Base64Encode(msg->bytes.data(), msg->bytes.size()))};
+    napi_create_int32(env, static_cast<int32_t>(msg->type), &argv[1]);
+    napi_call_function(env, undef, cb, 3, argv, nullptr);
+}
+
+napi_value NapiCdmSetMessageCallback(napi_env env, napi_callback_info info) {
+    static napi_threadsafe_function current = nullptr;  // JS thread only
+    size_t argc = 1;
+    napi_value args[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+
+    napi_threadsafe_function next = nullptr;
+    napi_valuetype t = napi_undefined;
+    if (argc >= 1) napi_typeof(env, args[0], &t);
+    if (t == napi_function &&
+        napi_create_threadsafe_function(env, args[0], nullptr, MakeStr(env, "WidevineCdmMessage"), 0, 1,
+                                        nullptr, nullptr, nullptr, &CdmMessageCallJs, &next) != napi_ok) {
+        next = nullptr;
+    }
+    // Swap the sink first: afterwards no CDM thread can still be using the old function.
+    if (next) {
+        WvCdmManager::Instance().SetMessageSink([next](SessionMessage&& m) {
+            auto* payload = new SessionMessage(std::move(m));
+            if (napi_call_threadsafe_function(next, payload, napi_tsfn_nonblocking) != napi_ok) {
+                delete payload;
+            }
+        });
+    } else {
+        WvCdmManager::Instance().SetMessageSink(nullptr);
+    }
+    if (current) napi_release_threadsafe_function(current, napi_tsfn_release);
+    current = next;
+    napi_value v = nullptr;
+    napi_get_undefined(env, &v);
+    return v;
+}
+
+napi_value NapiCdmSetOutputState(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    const int64_t raw = argc >= 1 ? GetI64(env, args[0], 0) : 0;
+    OutputState state = OutputState::kUnknown;
+    if (raw == 1) state = OutputState::kInternalOnly;
+    else if (raw == 2) state = OutputState::kExternal;
+    WvCdmManager::Instance().SetOutputState(state);
+    napi_value v = nullptr;
+    napi_get_undefined(env, &v);
     return v;
 }
 
@@ -1464,6 +1555,8 @@ static napi_value Init(napi_env env, napi_value exports) {
         {"cdmCreateSessionAndChallenge", nullptr, wv_hmos::NapiCdmCreateSessionAndChallenge, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"cdmUpdateSession", nullptr, wv_hmos::NapiCdmUpdateSession, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"cdmCloseSession", nullptr, wv_hmos::NapiCdmCloseSession, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"cdmSetMessageCallback", nullptr, wv_hmos::NapiCdmSetMessageCallback, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"cdmSetOutputState", nullptr, wv_hmos::NapiCdmSetOutputState, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"createPlayer", nullptr, wv_hmos::NapiCreatePlayer, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setEventCallback", nullptr, wv_hmos::NapiSetEventCallback, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"pollPlayer", nullptr, wv_hmos::NapiPollPlayer, nullptr, nullptr, nullptr, napi_default, nullptr},

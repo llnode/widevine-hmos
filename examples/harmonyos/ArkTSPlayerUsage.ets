@@ -4,9 +4,11 @@
 //   1. Widevine CDM v10 initialization & generic PSSH -> License exchange
 //   2. Aspect-ratio-exact XComponent sizing via UIContext.vp2px()
 //   3. TSFN push-driven state updates with 0 Hz polling while paused
+//   4. License renewal and display output state reporting
 
 import nativePlayer, { WidevinePlayerSnapshot } from 'libwidevine_player.so';
 import { common } from '@kit.AbilityKit';
+import { display } from '@kit.ArkUI';
 
 interface CdmInitResult { ok: boolean; version?: string; error?: string; }
 interface CdmChallengeResult { ok: boolean; sessionId: string; challengeB64: string; challengeBytes: number; error?: string; }
@@ -54,6 +56,45 @@ export struct WidevineVideoSurface {
   private drmSessionId: string = '';
   private pollTimer: number = -1;
   private disposed: boolean = false;
+  private storageDir: string = '';
+  private readonly onDisplayChange = (_id: number): void => { this.reportOutputState(); };
+  private readonly onCaptureChange = (_captured: boolean): void => { this.reportOutputState(); };
+
+  aboutToAppear(): void {
+    try {
+      display.on('add', this.onDisplayChange);
+      display.on('remove', this.onDisplayChange);
+      display.on('captureStatusChange', this.onCaptureChange);
+    } catch (_e) {
+      // Cannot observe changes: reportOutputState() still runs before each license request.
+    }
+  }
+
+  // Reports what the system actually says; anything undeterminable stays "unknown".
+  private async reportOutputState(): Promise<void> {
+    let state = 0;
+    try {
+      const displays = await display.getAllDisplays();
+      state = (displays.length === 1 && !display.isCaptured()) ? 1 : 2;
+    } catch (_e) {
+      state = 0;
+    }
+    nativePlayer.cdmSetOutputState(state);
+  }
+
+  private async renewLicense(sessionId: string, challengeB64: string): Promise<void> {
+    if (this.disposed || !this.licenseHandler || sessionId !== this.drmSessionId) return;
+    try {
+      const licenseB64 = await this.licenseHandler.exchangeLicense(challengeB64, sessionId);
+      if (this.disposed || sessionId !== this.drmSessionId) return;
+      const res = JSON.parse(
+        nativePlayer.cdmUpdateSession(this.storageDir, sessionId, licenseB64)
+      ) as CdmUpdateResult;
+      if (!res.ok) this.errorMessage = `License renewal failed: ${res.error ?? 'unknown'}`;
+    } catch (_e) {
+      if (!this.disposed) this.errorMessage = 'License renewal request failed';
+    }
+  }
 
   private computeVideoBoxWidthVp(): number {
     if (this.areaWidthVp <= 0 || this.areaHeightVp <= 0) return 360;
@@ -78,6 +119,14 @@ export struct WidevineVideoSurface {
   aboutToDisappear(): void {
     this.disposed = true;
     clearTimeout(this.pollTimer);
+    try {
+      display.off('add', this.onDisplayChange);
+      display.off('remove', this.onDisplayChange);
+      display.off('captureStatusChange', this.onCaptureChange);
+    } catch (_e) {
+      // Nothing was registered.
+    }
+    nativePlayer.cdmSetMessageCallback(null);
     if (this.playerId > 0) {
       const pid = this.playerId;
       this.playerId = -1;
@@ -95,6 +144,7 @@ export struct WidevineVideoSurface {
     const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
     if (!ctx) return;
     const storageDir = `${ctx.filesDir}/widevine_cdm`;
+    this.storageDir = storageDir;
 
     // 1. Initialize Widevine CDM (loads libwvs.so globally, then libwidevinecdm.so)
     const initRes = JSON.parse(nativePlayer.cdmEnsureInitialized(storageDir)) as CdmInitResult;
@@ -113,6 +163,13 @@ export struct WidevineVideoSurface {
         return;
       }
     }
+
+    // Handle renewals and report the real output state before requesting a license
+    nativePlayer.cdmSetMessageCallback((sessionId: string, _type: number, challengeB64: string) => {
+      this.renewLicense(sessionId, challengeB64);
+    });
+    await this.reportOutputState();
+    if (this.disposed) return;
 
     // 3. Create session & generate Widevine license challenge from PSSH box
     const chRes = JSON.parse(

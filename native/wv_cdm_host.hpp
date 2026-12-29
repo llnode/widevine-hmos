@@ -8,12 +8,18 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <functional>
+#include <map>
 #include <mutex>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 namespace wv_hmos {
@@ -183,6 +189,67 @@ private:
     std::string path_;
 };
 
+// Returns and clears the pending dl error. dlerror() must be called only once per failure:
+// a second call returns nullptr.
+inline std::string TakeDlError() {
+    const char* err = dlerror();
+    return err ? err : "unknown";
+}
+
+// CDM message that is not the direct reply to CreateSessionAndGenerateRequest (e.g. a renewal).
+struct SessionMessage {
+    std::string sessionId;
+    cdm::MessageType type = cdm::kLicenseRequest;
+    std::vector<uint8_t> bytes;
+};
+
+// Hands asynchronous CDM messages to the app; keeps a short backlog until a sink is attached.
+// The sink runs under mu_ and must not block or call back into the CDM.
+class SessionMessageHub {
+public:
+    using Sink = std::function<void(SessionMessage&&)>;
+
+    void SetSink(Sink sink) {
+        std::lock_guard<std::mutex> lk(mu_);
+        sink_ = std::move(sink);
+        while (sink_ && !backlog_.empty()) {
+            SessionMessage m = std::move(backlog_.front());
+            backlog_.pop_front();
+            sink_(std::move(m));
+        }
+    }
+
+    void Post(SessionMessage&& m) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (sink_) {
+            sink_(std::move(m));
+            return;
+        }
+        if (backlog_.size() >= 16) backlog_.pop_front();
+        backlog_.push_back(std::move(m));
+    }
+
+    void DropSession(const std::string& sid) {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto it = backlog_.begin(); it != backlog_.end();) {
+            it = (it->sessionId == sid) ? backlog_.erase(it) : it + 1;
+        }
+    }
+
+private:
+    std::mutex mu_;
+    Sink sink_;
+    std::deque<SessionMessage> backlog_;
+};
+
+// Display topology as observed by the app. The host never claims HDCP: HarmonyOS exposes no
+// API here to verify it.
+enum class OutputState : int {
+    kUnknown = 0,       // Not reported: output protection queries fail
+    kInternalOnly = 1,  // Built-in panel only, no casting / mirroring / recording
+    kExternal = 2,      // External, mirrored, cast or captured output
+};
+
 class WvCdmHost final : public cdm::Host_10 {
 public:
     std::string storageDir;
@@ -196,7 +263,11 @@ public:
     bool hasMessage = false;
     cdm::MessageType messageType = cdm::kLicenseRequest;
     std::vector<uint8_t> messageBytes;
-    int usableKeyCount = 0;
+    bool capturingRequest = false;  // True only inside CreateSessionAndGenerateRequest
+    std::map<std::string, int> usableKeys;  // sessionId -> usable key count
+    SessionMessageHub messages;
+    std::function<void(int64_t, void*)> timerScheduler;
+    std::atomic<OutputState> outputState{OutputState::kUnknown};
 
     void ResetCall() {
         promiseResolved = false;
@@ -211,11 +282,8 @@ public:
     }
 
     void SetTimer(int64_t delayMs, void* context) override {
-        pendingTimers_.push_back({delayMs, context});
+        if (timerScheduler) timerScheduler(delayMs, context);
     }
-
-    struct PendingTimer { int64_t delayMs; void* context; };
-    std::vector<PendingTimer> pendingTimers_;
 
     cdm::Time GetCurrentWallTime() override {
         using namespace std::chrono;
@@ -245,31 +313,52 @@ public:
 
     void OnSessionMessage(const char* sid, uint32_t sidLen, cdm::MessageType type,
                           const char* msg, uint32_t msgLen) override {
-        if (sid && sidLen > 0) sessionId.assign(sid, sidLen);
-        hasMessage = true;
-        messageType = type;
-        messageBytes.assign(reinterpret_cast<const uint8_t*>(msg),
-                            reinterpret_cast<const uint8_t*>(msg) + msgLen);
+        std::vector<uint8_t> bytes;
+        if (msg && msgLen > 0) {
+            bytes.assign(reinterpret_cast<const uint8_t*>(msg),
+                         reinterpret_cast<const uint8_t*>(msg) + msgLen);
+        }
+        if (capturingRequest && !hasMessage) {
+            if (sid && sidLen > 0) sessionId.assign(sid, sidLen);
+            hasMessage = true;
+            messageType = type;
+            messageBytes = std::move(bytes);
+            return;
+        }
+        messages.Post({std::string(sid ? sid : "", sid ? sidLen : 0), type, std::move(bytes)});
     }
 
-    void OnSessionKeysChange(const char*, uint32_t, bool,
+    void OnSessionKeysChange(const char* sid, uint32_t sidLen, bool,
                              const cdm::KeyInformation* keys, uint32_t count) override {
-        usableKeyCount = 0;
+        int usable = 0;
         for (uint32_t i = 0; i < count; ++i) {
-            if (keys[i].status == cdm::kUsable) usableKeyCount++;
+            if (keys[i].status == cdm::kUsable) usable++;
         }
+        usableKeys[std::string(sid ? sid : "", sid ? sidLen : 0)] = usable;
     }
 
     void OnExpirationChange(const char*, uint32_t, cdm::Time) override {}
     void OnSessionClosed(const char*, uint32_t) override {}
     void SendPlatformChallenge(const char*, uint32_t, const char*, uint32_t) override {}
 
-    void EnableOutputProtection(uint32_t) override { QueryOutputProtectionStatus(); }
+    // Protection cannot be enabled from here; the CDM polls QueryOutputProtectionStatus() itself.
+    void EnableOutputProtection(uint32_t) override {}
     void QueryOutputProtectionStatus() override {
-        if (cdmPtr) {
-            cdmPtr->OnQueryOutputProtectionStatus(cdm::kQuerySucceeded,
-                                                  cdm::kLinkTypeInternal,
-                                                  cdm::kProtectionHDCP);
+        if (!cdmPtr) return;
+        switch (outputState.load(std::memory_order_acquire)) {
+            case OutputState::kInternalOnly:
+                cdmPtr->OnQueryOutputProtectionStatus(cdm::kQuerySucceeded, cdm::kLinkTypeInternal,
+                                                      cdm::kProtectionNone);
+                break;
+            case OutputState::kExternal:
+                cdmPtr->OnQueryOutputProtectionStatus(cdm::kQuerySucceeded,
+                                                      cdm::kLinkTypeInternal | cdm::kLinkTypeUnknown,
+                                                      cdm::kProtectionNone);
+                break;
+            default:
+                cdmPtr->OnQueryOutputProtectionStatus(cdm::kQueryFailed, cdm::kLinkTypeNone,
+                                                      cdm::kProtectionNone);
+                break;
         }
     }
     void OnDeferredInitializationDone(cdm::StreamType, cdm::Status) override {}
@@ -304,14 +393,14 @@ public:
         if (!wvsHandle_) {
             wvsHandle_ = dlopen("libwvs.so", RTLD_NOW | RTLD_GLOBAL);
             if (!wvsHandle_) {
-                errOut = std::string("dlopen libwvs.so: ") + (dlerror() ? dlerror() : "unknown");
+                errOut = "dlopen libwvs.so: " + TakeDlError();
                 return false;
             }
         }
         if (!cdmHandle_) {
             cdmHandle_ = dlopen("libwidevinecdm.so", RTLD_NOW | RTLD_LOCAL);
             if (!cdmHandle_) {
-                errOut = std::string("dlopen libwidevinecdm.so: ") + (dlerror() ? dlerror() : "unknown");
+                errOut = "dlopen libwidevinecdm.so: " + TakeDlError();
                 return false;
             }
             fnInit_ = reinterpret_cast<void (*)()>(dlsym(cdmHandle_, "InitializeCdmModule_4"));
@@ -326,6 +415,12 @@ public:
         if (!moduleInit_) {
             fnInit_();
             moduleInit_ = true;
+        }
+        if (!timerStarted_) {
+            timerStarted_ = true;
+            host_.timerScheduler = [this](int64_t delayMs, void* ctx) { ScheduleTimer(delayMs, ctx); };
+            // The manager is a process-lifetime singleton, so the thread is never joined.
+            std::thread(&WvCdmManager::TimerLoop, this).detach();
         }
         if (!cdm_) {
             static const char kKeySys[] = "com.widevine.alpha";
@@ -372,8 +467,10 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         host_.ResetCall();
         host_.sessionId.clear();
+        host_.capturingRequest = true;
         cdm_->CreateSessionAndGenerateRequest(nextPid_++, cdm::kTemporary, cdm::kCenc,
                                               pssh.data(), static_cast<uint32_t>(pssh.size()));
+        host_.capturingRequest = false;
         if (host_.promiseRejected || !host_.hasMessage || host_.messageBytes.empty()) {
             errOut = host_.lastError.empty() ? "No challenge generated" : host_.lastError;
             return false;
@@ -392,10 +489,12 @@ public:
         if (!EnsureInitialized(storageDir, ver, errOut)) return false;
         std::lock_guard<std::mutex> lk(mu_);
         host_.ResetCall();
-        host_.usableKeyCount = 0;
         cdm_->UpdateSession(nextPid_++, sid.c_str(), static_cast<uint32_t>(sid.size()),
                             resp.data(), static_cast<uint32_t>(resp.size()));
-        usableKeysOut = host_.usableKeyCount;
+        // A renewal may leave key statuses unchanged, in which case the CDM need not call
+        // OnSessionKeysChange again; use the last known count for this session.
+        auto keyIt = host_.usableKeys.find(sid);
+        usableKeysOut = keyIt != host_.usableKeys.end() ? keyIt->second : 0;
         if (host_.promiseRejected || usableKeysOut <= 0) {
             errOut = host_.lastError.empty() ? "No usable keys" : host_.lastError;
             return false;
@@ -407,8 +506,14 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         if (cdm_ && !sid.empty()) {
             cdm_->CloseSession(nextPid_++, sid.c_str(), static_cast<uint32_t>(sid.size()));
+            host_.usableKeys.erase(sid);
+            host_.messages.DropSession(sid);
         }
     }
+
+    // Neither call takes mu_, so the UI thread never waits for a frame decode.
+    void SetMessageSink(SessionMessageHub::Sink sink) { host_.messages.SetSink(std::move(sink)); }
+    void SetOutputState(OutputState s) { host_.outputState.store(s, std::memory_order_release); }
 
     // Video decoder controls (serialized under mu_)
     cdm::Status InitVideoDecoder(int width, int height, int avcProfile, bool isEncrypted) {
@@ -460,6 +565,48 @@ public:
     }
 
 private:
+    using TimerClock = std::chrono::steady_clock;
+
+    // Called by the CDM from inside a CDM call (mu_ held). Lock order: mu_ -> timerMu_.
+    void ScheduleTimer(int64_t delayMs, void* context) {
+        constexpr int64_t kMaxDelayMs = 365LL * 24 * 3600 * 1000;
+        const int64_t clampedMs = delayMs <= 0 ? 0 : (delayMs > kMaxDelayMs ? kMaxDelayMs : delayMs);
+        const auto due = TimerClock::now() + std::chrono::milliseconds(clampedMs);
+        {
+            std::lock_guard<std::mutex> lk(timerMu_);
+            timers_.emplace(due, context);
+        }
+        timerCv_.notify_one();
+    }
+
+    void TimerLoop() {
+        std::unique_lock<std::mutex> lk(timerMu_);
+        for (;;) {
+            if (timers_.empty()) {
+                timerCv_.wait(lk);
+                continue;
+            }
+            const auto due = timers_.begin()->first;
+            if (TimerClock::now() < due) {
+                timerCv_.wait_until(lk, due);
+                continue;
+            }
+            void* context = timers_.begin()->second;
+            timers_.erase(timers_.begin());
+            lk.unlock();  // Never hold timerMu_ while taking mu_
+            {
+                std::lock_guard<std::mutex> cdmLock(mu_);
+                if (cdm_) cdm_->TimerExpired(context);
+            }
+            lk.lock();
+        }
+    }
+
+    std::mutex timerMu_;
+    std::condition_variable timerCv_;
+    std::multimap<TimerClock::time_point, void*> timers_;
+    bool timerStarted_ = false;
+
     std::mutex mu_;
     void* wvsHandle_ = nullptr;
     void* cdmHandle_ = nullptr;

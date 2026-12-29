@@ -467,6 +467,24 @@ inline bool ConvertAvccSampleToAnnexB(const uint8_t* src,
     return true;
 }
 
+// Bounds the untrusted 32-bit trun sample_count by what the box / segment can actually hold,
+// so a malformed segment cannot trigger a multi-gigabyte allocation.
+inline uint32_t ClampTrunSampleCount(uint32_t count, uint32_t flags, size_t entryBytesAvailable,
+                                     uint32_t defaultSampleSize, size_t segmentSize) {
+    size_t entrySize = 0;
+    for (uint32_t bit : {0x100u, 0x200u, 0x400u, 0x800u}) {
+        if (flags & bit) entrySize += 4;
+    }
+    size_t maxCount = 0;
+    if (entrySize > 0) {
+        maxCount = entryBytesAvailable / entrySize;
+    } else if (defaultSampleSize > 0) {
+        // No per-sample fields: every sample uses the default size and must fit in the segment.
+        maxCount = segmentSize / defaultSampleSize;
+    }
+    return static_cast<uint32_t>(std::min<size_t>(count, maxCount));
+}
+
 inline std::vector<VideoPacket> ParseVideoSegment(const std::vector<uint8_t>& segBuf,
                                                   const VideoInitInfo& init) {
     static const uint8_t kPiffUuid[16] = {
@@ -513,8 +531,10 @@ inline std::vector<VideoPacket> ParseVideoSegment(const std::vector<uint8_t>& se
                     size_t o = tb.hdrEnd + 8;
                     if ((flags & 0x01) && o + 4 <= tb.end) { trunDataOff = ReadBEI32(segBuf.data() + o); o += 4; }
                     if ((flags & 0x04) && o + 4 <= tb.end) { o += 4; }
+                    count = ClampTrunSampleCount(count, flags, tb.end > o ? tb.end - o : 0,
+                                                 defaultSize, segBuf.size());
                     trunSamples.reserve(count);
-                    for (uint32_t k = 0; k < count && o < tb.end; ++k) {
+                    for (uint32_t k = 0; k < count; ++k) {
                         TrunSample ts{defaultDur, defaultSize, 0};
                         if ((flags & 0x100) && o + 4 <= tb.end) { ts.dur = ReadBE32(segBuf.data() + o); o += 4; }
                         if ((flags & 0x200) && o + 4 <= tb.end) { ts.sz = ReadBE32(segBuf.data() + o); o += 4; }
@@ -645,8 +665,10 @@ inline std::vector<AudioPacket> ParseAudioSegment(const std::vector<uint8_t>& se
                     size_t o = tb.hdrEnd + 8;
                     if ((flags & 0x01) && o + 4 <= tb.end) { trunDataOff = ReadBEI32(segBuf.data() + o); o += 4; }
                     if ((flags & 0x04) && o + 4 <= tb.end) { o += 4; }
+                    count = ClampTrunSampleCount(count, flags, tb.end > o ? tb.end - o : 0,
+                                                 defaultSize, segBuf.size());
                     trunSamples.reserve(count);
-                    for (uint32_t k = 0; k < count && o < tb.end; ++k) {
+                    for (uint32_t k = 0; k < count; ++k) {
                         TrunSample ts{defaultDur, defaultSize};
                         if ((flags & 0x100) && o + 4 <= tb.end) { ts.dur = ReadBE32(segBuf.data() + o); o += 4; }
                         if ((flags & 0x200) && o + 4 <= tb.end) { ts.sz = ReadBE32(segBuf.data() + o); o += 4; }
