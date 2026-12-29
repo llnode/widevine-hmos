@@ -3,12 +3,14 @@
 
 #include "rcp_fetcher.hpp"
 
+#include <dlfcn.h>
 #include <multimedia/player_framework/native_avbuffer.h>
 #include <multimedia/player_framework/native_avcodec_audiocodec.h>
 #include <multimedia/player_framework/native_avcodec_base.h>
 #include <multimedia/player_framework/native_avformat.h>
 #include <ohaudio/native_audiorenderer.h>
 #include <ohaudio/native_audiostreambuilder.h>
+#include <time.h>
 
 #include <algorithm>
 #include <atomic>
@@ -207,6 +209,11 @@ public:
             clockValid_ = false;
             clockPtsUs_ = newStartPtsUs;
             clockUpdatedAt_ = std::chrono::steady_clock::now();
+            callbackFramesWritten_ = 0;
+            anchorValid_ = false;
+            anchorFrame_ = 0;
+            anchorPtsUs_ = newStartPtsUs;
+            loggedHwSync_.store(false, std::memory_order_release);
         }
         flushing_.store(false, std::memory_order_release);
         if (playing_.load(std::memory_order_acquire)) {
@@ -217,20 +224,70 @@ public:
         pcmCv_.notify_all();
     }
 
-    // Master Audio Clock in microseconds (incorporates playback speed + Bluetooth audioDelay offset)
+    // Master Audio Clock in microseconds (uses OHAudio hardware presentation timestamp
+    // + HAL latency to compensate AudioServer/HAL ring-buffer delay, plus speed & BT delay).
+    // Lock order: rendererMu_ -> pcmMu_ (never reversed).
     bool GetMasterClockUs(int64_t& outUs) {
+        const float spd = speed_.load(std::memory_order_acquire);
+        const bool isPlaying = playing_.load(std::memory_order_acquire);
+        const int64_t btDelayUs = audioDelayUs_.load(std::memory_order_acquire);
+
+        bool haveHwTs = false;
+        int64_t hwPos = 0;
+        int64_t hwTimeNs = 0;
+        int64_t hwExtraLatUs = 0;
+        int64_t fallbackTotalLatUs = 120000;
+        {
+            std::lock_guard<std::mutex> rlk(rendererMu_);
+            hwExtraLatUs = hwExtraLatencyUs_;
+            fallbackTotalLatUs = fallbackTotalLatencyUs_;
+            if (renderer_ && isPlaying) {
+                auto fnTsInfo = GetAudioTimestampInfoFn();
+                if (fnTsInfo &&
+                    fnTsInfo(renderer_, &hwPos, &hwTimeNs) == AUDIOSTREAM_SUCCESS &&
+                    hwPos > 0 && hwTimeNs > 0) {
+                    haveHwTs = true;
+                } else if (OH_AudioRenderer_GetTimestamp(renderer_, CLOCK_MONOTONIC, &hwPos, &hwTimeNs) == AUDIOSTREAM_SUCCESS &&
+                           hwPos > 0 && hwTimeNs > 0) {
+                    haveHwTs = true;
+                }
+            }
+        }
+
         std::lock_guard<std::mutex> lk(pcmMu_);
         if (!clockValid_) return false;
+        const int sr = outputSampleRate_.load(std::memory_order_acquire);
+
+        if (haveHwTs && anchorValid_ && sr > 0) {
+            int64_t framesBehind = anchorFrame_ - hwPos;
+            if (framesBehind >= -(sr / 4) && framesBehind <= sr * 2) {
+                int64_t nowNs = MonotonicNowNs();
+                int64_t elapsedUs = (nowNs - hwTimeNs) / 1000LL;
+                elapsedUs = std::max<int64_t>(-50000, std::min<int64_t>(150000, elapsedUs));
+                int64_t osBufferedUs = (framesBehind * 1000000LL) / sr;
+                int64_t pts = anchorPtsUs_ - osBufferedUs + static_cast<int64_t>(elapsedUs * spd) - hwExtraLatUs;
+                if (!loggedHwSync_.exchange(true, std::memory_order_acq_rel)) {
+                    OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+                        "AudioEngine HW clock locked: anchorF=%{public}lld hwPos=%{public}lld osBufMs=%{public}lld hwLatMs=%{public}lld btDelayMs=%{public}lld",
+                        static_cast<long long>(anchorFrame_), static_cast<long long>(hwPos),
+                        static_cast<long long>(osBufferedUs / 1000),
+                        static_cast<long long>(hwExtraLatUs / 1000),
+                        static_cast<long long>(btDelayUs / 1000));
+                }
+                outUs = pts - btDelayUs;
+                return true;
+            }
+        }
+
         int64_t pts = clockPtsUs_;
-        if (playing_.load(std::memory_order_acquire)) {
+        if (isPlaying) {
             auto elapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - clockUpdatedAt_).count();
-            // Clamp interpolation gap to avoid runaway during stalls
             elapsedUs = std::min<int64_t>(elapsedUs, 120000);
-            pts += static_cast<int64_t>(elapsedUs * speed_.load(std::memory_order_acquire));
+            pts += static_cast<int64_t>(elapsedUs * spd);
+            pts -= fallbackTotalLatUs;
         }
-        // Positive audioDelayUs means audio is delayed relative to video (BT headset), so shift video later
-        outUs = pts - audioDelayUs_.load(std::memory_order_acquire);
+        outUs = pts - btDelayUs;
         return true;
     }
 
@@ -271,6 +328,10 @@ public:
             pcmQueue_.clear();
             pcmBufferedBytes_ = 0;
             clockValid_ = false;
+            callbackFramesWritten_ = 0;
+            anchorValid_ = false;
+            anchorFrame_ = 0;
+            anchorPtsUs_ = 0;
         }
         flushing_.store(false, std::memory_order_release);
     }
@@ -282,6 +343,27 @@ private:
         std::vector<uint8_t> bytes;
         size_t readOff = 0;
     };
+
+    using FnGetAudioTimestampInfo = OH_AudioStream_Result (*)(OH_AudioRenderer*, int64_t*, int64_t*);
+    using FnGetLatency = OH_AudioStream_Result (*)(OH_AudioRenderer*, OH_AudioStream_LatencyType, int32_t*);
+
+    static FnGetAudioTimestampInfo GetAudioTimestampInfoFn() {
+        static FnGetAudioTimestampInfo fn = reinterpret_cast<FnGetAudioTimestampInfo>(
+            dlsym(RTLD_DEFAULT, "OH_AudioRenderer_GetAudioTimestampInfo"));
+        return fn;
+    }
+
+    static FnGetLatency GetLatencyFn() {
+        static FnGetLatency fn = reinterpret_cast<FnGetLatency>(
+            dlsym(RTLD_DEFAULT, "OH_AudioRenderer_GetLatency"));
+        return fn;
+    }
+
+    static int64_t MonotonicNowNs() {
+        struct timespec ts{};
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + static_cast<int64_t>(ts.tv_nsec);
+    }
 
     size_t MaxPcmBufferBytes() const {
         int sr = outputSampleRate_.load(std::memory_order_acquire);
@@ -321,13 +403,37 @@ private:
         }
         rendererSr_ = sampleRate;
         rendererCh_ = channels;
+        int32_t hwLatMs = 0;
+        int32_t allLatMs = 0;
+        auto fnLat = GetLatencyFn();
+        if (fnLat &&
+            fnLat(renderer_, AUDIOSTREAM_LATENCY_TYPE_HARDWARE, &hwLatMs) == AUDIOSTREAM_SUCCESS &&
+            hwLatMs > 0) {
+            hwExtraLatencyUs_ = static_cast<int64_t>(std::min(hwLatMs, 60)) * 1000LL;
+        } else {
+            hwExtraLatencyUs_ = 25000;
+        }
+        if (fnLat &&
+            fnLat(renderer_, AUDIOSTREAM_LATENCY_TYPE_ALL, &allLatMs) == AUDIOSTREAM_SUCCESS &&
+            allLatMs > 0) {
+            fallbackTotalLatencyUs_ = static_cast<int64_t>(std::max(20, std::min(allLatMs, 260))) * 1000LL;
+        } else {
+            fallbackTotalLatencyUs_ = 120000;
+        }
+        {
+            std::lock_guard<std::mutex> plk(pcmMu_);
+            callbackFramesWritten_ = 0;
+            anchorValid_ = false;
+            anchorFrame_ = 0;
+            loggedHwSync_.store(false, std::memory_order_release);
+        }
         OH_AudioRenderer_SetSpeed(renderer_, speed_.load(std::memory_order_acquire));
         OH_AudioRenderer_SetVolume(renderer_, muted_.load(std::memory_order_acquire) ? 0.0f : 1.0f);
         if (playing_.load(std::memory_order_acquire)) {
             OH_AudioStream_Result startRes = OH_AudioRenderer_Start(renderer_);
             OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
-                "OH_AudioRenderer started sr=%{public}d ch=%{public}d res=%{public}d",
-                sampleRate, channels, static_cast<int>(startRes));
+                "OH_AudioRenderer started sr=%{public}d ch=%{public}d hwLat=%{public}dms allLat=%{public}dms res=%{public}d",
+                sampleRate, channels, hwLatMs, allLatMs, static_cast<int>(startRes));
         }
         return true;
     }
@@ -418,12 +524,17 @@ private:
             std::lock_guard<std::mutex> lk(self->pcmMu_);
             int sr = self->outputSampleRate_.load(std::memory_order_acquire);
             int ch = self->outputChannels_.load(std::memory_order_acquire);
-            int bytesPerSec = (sr > 0 ? sr : 48000) * (ch > 0 ? ch : 2) * 2;
+            int bytesPerFrame = (ch > 0 ? ch : 2) * 2;
+            int bytesPerSec = (sr > 0 ? sr : 48000) * bytesPerFrame;
+            int64_t startPtsUs = 0;
+            bool haveStartPts = false;
             while (written < need && !self->pcmQueue_.empty()) {
                 auto& front = self->pcmQueue_.front();
-                if (written == 0 && bytesPerSec > 0) {
+                if (!haveStartPts && bytesPerSec > 0) {
                     int64_t offUs = static_cast<int64_t>((static_cast<int64_t>(front.readOff) * 1000000LL) / bytesPerSec);
-                    self->clockPtsUs_ = front.ptsUs + offUs;
+                    startPtsUs = front.ptsUs + offUs;
+                    haveStartPts = true;
+                    self->clockPtsUs_ = startPtsUs;
                     self->clockUpdatedAt_ = std::chrono::steady_clock::now();
                     self->clockValid_ = true;
                 }
@@ -436,6 +547,16 @@ private:
                 if (front.readOff >= front.bytes.size()) {
                     self->pcmQueue_.pop_front();
                 }
+            }
+            if (haveStartPts && written > 0 && bytesPerFrame > 0 && bytesPerSec > 0) {
+                int64_t writtenFrames = static_cast<int64_t>(written / static_cast<size_t>(bytesPerFrame));
+                int64_t writtenUs = static_cast<int64_t>((static_cast<int64_t>(written) * 1000000LL) / bytesPerSec);
+                self->anchorFrame_ = self->callbackFramesWritten_ + writtenFrames;
+                self->anchorPtsUs_ = startPtsUs + writtenUs;
+                self->anchorValid_ = true;
+            }
+            if (bytesPerFrame > 0) {
+                self->callbackFramesWritten_ += static_cast<int64_t>(need / static_cast<size_t>(bytesPerFrame));
             }
         }
         if (written > 0 && !self->loggedFirstRender_.exchange(true, std::memory_order_acq_rel)) {
@@ -455,6 +576,8 @@ private:
     OH_AudioRenderer* renderer_ = nullptr;
     int rendererSr_ = 0;
     int rendererCh_ = 0;
+    int64_t hwExtraLatencyUs_ = 25000;
+    int64_t fallbackTotalLatencyUs_ = 120000;
 
     int configuredSampleRate_ = 48000;
     int configuredChannels_ = 2;
@@ -467,6 +590,7 @@ private:
     std::atomic<bool> flushing_{false};
     std::atomic<bool> loggedFirstOutput_{false};
     std::atomic<bool> loggedFirstRender_{false};
+    std::atomic<bool> loggedHwSync_{false};
     std::atomic<float> speed_{1.0f};
     std::atomic<int64_t> audioDelayUs_{0};
 
@@ -481,6 +605,10 @@ private:
     bool clockValid_ = false;
     int64_t clockPtsUs_ = 0;
     std::chrono::steady_clock::time_point clockUpdatedAt_{};
+    int64_t callbackFramesWritten_ = 0;
+    bool anchorValid_ = false;
+    int64_t anchorFrame_ = 0;
+    int64_t anchorPtsUs_ = 0;
 };
 
 }  // namespace wv_hmos

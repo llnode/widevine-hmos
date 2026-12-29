@@ -545,8 +545,9 @@ private:
                 segCv_.notify_all();
                 NotifyJs();
                 OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
-                    "VideoInit parsed: segs=%{public}zu dur=%{public}.1fs ts=%{public}u prof=%{public}d",
-                    vInit.segments.size(), vInit.totalDurationUs / 1e6, vInit.timescale, vInit.avcProfile);
+                    "VideoInit parsed: segs=%{public}zu dur=%{public}.1fs ts=%{public}u prof=%{public}d editOff=%{public}lldms",
+                    vInit.segments.size(), vInit.totalDurationUs / 1e6, vInit.timescale, vInit.avcProfile,
+                    static_cast<long long>(vInit.ptsOffsetUs / 1000));
             }
 
             if (latestGen != curGen) {
@@ -823,9 +824,10 @@ private:
                     return;
                 }
                 OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
-                    "AudioInit parsed: sr=%{public}d ch=%{public}d ts=%{public}u asc=%{public}zu enc=%{public}d segs=%{public}zu",
+                    "AudioInit parsed: sr=%{public}d ch=%{public}d ts=%{public}u asc=%{public}zu enc=%{public}d segs=%{public}zu editOff=%{public}lldms",
                     aInit.sampleRate, aInit.channelCount, aInit.timescale,
-                    aInit.audioSpecificConfig.size(), aInit.isEncrypted ? 1 : 0, aInit.segments.size());
+                    aInit.audioSpecificConfig.size(), aInit.isEncrypted ? 1 : 0, aInit.segments.size(),
+                    static_cast<long long>(aInit.ptsOffsetUs / 1000));
                 if (!audioEngine_.Init(aInit.sampleRate, aInit.channelCount, aInit.audioSpecificConfig)) {
                     OH_LOG_Print(LOG_APP, LOG_WARN, kLogDomain, kLogTag,
                         "AudioEngine Init failed; continuing video-only");
@@ -1000,7 +1002,7 @@ private:
                         });
                         continue;
                     }
-                    if (diffUs < -100000 && remainingFrames > 0) {
+                    if (diffUs < -60000 && remainingFrames > 0) {
                         // Drop late frame to keep lip-sync crisp
                         droppedFrames_.fetch_add(1, std::memory_order_relaxed);
                         item.frame.reset();

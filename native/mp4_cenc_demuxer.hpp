@@ -26,7 +26,12 @@ struct SidxSegment {
 };
 
 struct VideoInitInfo {
+    uint32_t movieTimescale = 1000;
     uint32_t timescale = 24000;
+    int64_t emptyEditDelayTicks = 0;
+    int64_t editMediaTimeTicks = 0;
+    bool hasEditMediaTime = false;
+    int64_t ptsOffsetUs = 0;
     int avcProfile = 77;
     int nalLengthSize = 4;
     bool isEncrypted = true;
@@ -39,7 +44,12 @@ struct VideoInitInfo {
 };
 
 struct AudioInitInfo {
+    uint32_t movieTimescale = 1000;
     uint32_t timescale = 48000;
+    int64_t emptyEditDelayTicks = 0;
+    int64_t editMediaTimeTicks = 0;
+    bool hasEditMediaTime = false;
+    int64_t ptsOffsetUs = 0;
     int channelCount = 2;
     int sampleRate = 48000;
     bool isEncrypted = false;
@@ -243,10 +253,71 @@ inline void ParseEsdsAudioSpecificConfig(const uint8_t* data, size_t len, std::v
     }
 }
 
+inline void ParseElstBox(const uint8_t* data,
+                         const Mp4Box& box,
+                         int64_t& emptyEditDelayTicks,
+                         int64_t& editMediaTimeTicks,
+                         bool& hasEditMediaTime) {
+    size_t h = box.hdrEnd;
+    if (h + 8 > box.end) return;
+    uint8_t ver = data[h];
+    uint32_t entryCount = ReadBE32(data + h + 4);
+    size_t off = h + 8;
+    for (uint32_t i = 0; i < entryCount; ++i) {
+        int64_t segDur = 0;
+        int64_t mediaTime = 0;
+        if (ver == 0) {
+            if (off + 12 > box.end) break;
+            segDur = static_cast<int64_t>(ReadBE32(data + off));
+            mediaTime = static_cast<int64_t>(ReadBEI32(data + off + 4));
+            off += 12;
+        } else {
+            if (off + 20 > box.end) break;
+            segDur = static_cast<int64_t>(ReadBE64(data + off));
+            mediaTime = static_cast<int64_t>(ReadBE64(data + off + 8));
+            off += 20;
+        }
+        if (mediaTime == -1) {
+            emptyEditDelayTicks += segDur;
+        } else {
+            editMediaTimeTicks = mediaTime;
+            hasEditMediaTime = true;
+            break;
+        }
+    }
+}
+
+inline int64_t ComputeEditPtsOffsetUs(uint32_t movieTimescale,
+                                      uint32_t trackTimescale,
+                                      int64_t emptyEditDelayTicks,
+                                      int64_t editMediaTimeTicks,
+                                      bool hasEditMediaTime) {
+    int64_t offsetUs = 0;
+    if (emptyEditDelayTicks > 0 && movieTimescale > 0) {
+        offsetUs += TicksToUs(emptyEditDelayTicks, movieTimescale);
+    }
+    if (hasEditMediaTime && trackTimescale > 0) {
+        offsetUs -= TicksToUs(editMediaTimeTicks, trackTimescale);
+    }
+    // Sanity guard against malformed edit lists (> 10s shift)
+    if (offsetUs > 10000000LL || offsetUs < -10000000LL) return 0;
+    return offsetUs;
+}
+
 inline void WalkVideoInitBoxes(const uint8_t* data, size_t start, size_t end, VideoInitInfo& info) {
     auto boxes = IterBoxes(data, start, end);
     for (const auto& b : boxes) {
-        if (TypeIs(b, "mdhd")) {
+        if (TypeIs(b, "mvhd")) {
+            size_t h = b.hdrEnd;
+            if (h + 16 <= b.end) {
+                uint8_t ver = data[h];
+                uint32_t ts = (ver == 0) ? ReadBE32(data + h + 12)
+                                         : (h + 24 <= b.end ? ReadBE32(data + h + 20) : 0);
+                if (ts > 0) info.movieTimescale = ts;
+            }
+        } else if (TypeIs(b, "elst")) {
+            ParseElstBox(data, b, info.emptyEditDelayTicks, info.editMediaTimeTicks, info.hasEditMediaTime);
+        } else if (TypeIs(b, "mdhd")) {
             size_t h = b.hdrEnd;
             if (h + 16 <= b.end) {
                 uint8_t ver = data[h];
@@ -267,10 +338,10 @@ inline void WalkVideoInitBoxes(const uint8_t* data, size_t start, size_t end, Vi
             }
         } else if (TypeIs(b, "sidx")) {
             ParseSidxBox(data, b, info.segments, info.totalDurationUs);
-        } else if (TypeIs(b, "moov") || TypeIs(b, "trak") || TypeIs(b, "mdia") ||
-                   TypeIs(b, "minf") || TypeIs(b, "stbl") || TypeIs(b, "stsd") ||
-                   TypeIs(b, "encv") || TypeIs(b, "avc1") || TypeIs(b, "avc3") ||
-                   TypeIs(b, "sinf") || TypeIs(b, "schi")) {
+        } else if (TypeIs(b, "moov") || TypeIs(b, "trak") || TypeIs(b, "edts") ||
+                   TypeIs(b, "mdia") || TypeIs(b, "minf") || TypeIs(b, "stbl") ||
+                   TypeIs(b, "stsd") || TypeIs(b, "encv") || TypeIs(b, "avc1") ||
+                   TypeIs(b, "avc3") || TypeIs(b, "sinf") || TypeIs(b, "schi")) {
             size_t sub = b.hdrEnd;
             if (TypeIs(b, "stsd")) sub += 8;
             else if (TypeIs(b, "encv") || TypeIs(b, "avc1") || TypeIs(b, "avc3")) sub += 78;
@@ -284,7 +355,17 @@ inline void WalkVideoInitBoxes(const uint8_t* data, size_t start, size_t end, Vi
 inline void WalkAudioInitBoxes(const uint8_t* data, size_t start, size_t end, AudioInitInfo& info) {
     auto boxes = IterBoxes(data, start, end);
     for (const auto& b : boxes) {
-        if (TypeIs(b, "mdhd")) {
+        if (TypeIs(b, "mvhd")) {
+            size_t h = b.hdrEnd;
+            if (h + 16 <= b.end) {
+                uint8_t ver = data[h];
+                uint32_t ts = (ver == 0) ? ReadBE32(data + h + 12)
+                                         : (h + 24 <= b.end ? ReadBE32(data + h + 20) : 0);
+                if (ts > 0) info.movieTimescale = ts;
+            }
+        } else if (TypeIs(b, "elst")) {
+            ParseElstBox(data, b, info.emptyEditDelayTicks, info.editMediaTimeTicks, info.hasEditMediaTime);
+        } else if (TypeIs(b, "mdhd")) {
             size_t h = b.hdrEnd;
             if (h + 16 <= b.end) {
                 uint8_t ver = data[h];
@@ -307,8 +388,9 @@ inline void WalkAudioInitBoxes(const uint8_t* data, size_t start, size_t end, Au
             }
         } else if (TypeIs(b, "sidx")) {
             ParseSidxBox(data, b, info.segments, info.totalDurationUs);
-        } else if (TypeIs(b, "moov") || TypeIs(b, "trak") || TypeIs(b, "mdia") ||
-                   TypeIs(b, "minf") || TypeIs(b, "stbl") || TypeIs(b, "stsd")) {
+        } else if (TypeIs(b, "moov") || TypeIs(b, "trak") || TypeIs(b, "edts") ||
+                   TypeIs(b, "mdia") || TypeIs(b, "minf") || TypeIs(b, "stbl") ||
+                   TypeIs(b, "stsd")) {
             size_t sub = b.hdrEnd;
             if (TypeIs(b, "stsd")) sub += 8;
             if (sub < b.end) {
@@ -321,12 +403,16 @@ inline void WalkAudioInitBoxes(const uint8_t* data, size_t start, size_t end, Au
 inline bool ParseVideoInit(const std::vector<uint8_t>& initBytes, VideoInitInfo& out) {
     out = VideoInitInfo{};
     WalkVideoInitBoxes(initBytes.data(), 0, initBytes.size(), out);
+    out.ptsOffsetUs = ComputeEditPtsOffsetUs(
+        out.movieTimescale, out.timescale, out.emptyEditDelayTicks, out.editMediaTimeTicks, out.hasEditMediaTime);
     return !out.segments.empty() && !out.spsPpsAnnexB.empty();
 }
 
 inline bool ParseAudioInit(const std::vector<uint8_t>& initBytes, AudioInitInfo& out) {
     out = AudioInitInfo{};
     WalkAudioInitBoxes(initBytes.data(), 0, initBytes.size(), out);
+    out.ptsOffsetUs = ComputeEditPtsOffsetUs(
+        out.movieTimescale, out.timescale, out.emptyEditDelayTicks, out.editMediaTimeTicks, out.hasEditMediaTime);
     return !out.segments.empty();
 }
 
@@ -485,7 +571,7 @@ inline std::vector<VideoPacket> ParseVideoSegment(const std::vector<uint8_t>& se
 
             VideoPacket pkt;
             pkt.dtsUs = TicksToUs(dtsTicks, init.timescale);
-            pkt.ptsUs = TicksToUs(dtsTicks + trunSamples[k].cto, init.timescale);
+            pkt.ptsUs = TicksToUs(dtsTicks + trunSamples[k].cto, init.timescale) + init.ptsOffsetUs;
             pkt.durationUs = TicksToUs(trunSamples[k].dur, init.timescale);
             pkt.isSync = (k == 0);
             pkt.isEncrypted = hasSenc && (k < sencCount);
@@ -577,7 +663,7 @@ inline std::vector<AudioPacket> ParseAudioSegment(const std::vector<uint8_t>& se
         for (const auto& s : trunSamples) {
             if (dataPos + s.sz > segBuf.size()) break;
             AudioPacket pkt;
-            pkt.ptsUs = TicksToUs(ptsTicks, init.timescale);
+            pkt.ptsUs = TicksToUs(ptsTicks, init.timescale) + init.ptsOffsetUs;
             pkt.durationUs = TicksToUs(s.dur, init.timescale);
             pkt.data.assign(segBuf.data() + dataPos, segBuf.data() + dataPos + s.sz);
             packets.push_back(std::move(pkt));
