@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "policy": "Metadata and SHA-256 verification registry only. Proprietary libwidevinecdm.so binaries are never stored or redistributed in this repository.",
+  "versions": [
+    {
+      "version": "4.10.3112.0",
+      "platform": "linux_arm64",
+      "cdm_interface_versions": [
+        10
+      ],
+      "cdm_host_versions": [
+        10,
+        11
+      ],
+      "orig_size": 20041928,
+      "orig_sha256": "46a70f3a5e37423327c3fb2e3c2b468ddd89bf28470437158ffb51af4ea4da3c",
+      "patched_size": 20041928,
+      "patched_sha256": "9f3949236c6dca66ea94fa23784e92ed61b870420b350fb5f4863a7e1d549590",
+      "irelative_fallbacks": {
+        "0x11f0ec0": "0xe56f5c",
+        "0x11f0e5c": "0xe56f5c",
+        "0x11f0df8": "0xe56f5c",
+        "0x11f2acc": "0x11f2b50"
+      },
+      "notes": "Verified on HarmonyOS NEXT arm64-v8a (1080p Widevine L3 software decode + HE-AAC 48 kHz OHAudio)."
+    }
+  ]
+}

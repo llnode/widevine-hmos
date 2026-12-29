@@ -14,50 +14,64 @@ Inspect the binary first to confirm architecture and relocations:
 python3 scripts/patch_cdm.py --inspect /path/to/libwidevinecdm.orig.so
 ```
 
-Expected output for Widevine CDM `4.10.3112.0` (`linux_arm64`):
+Expected output for Widevine CDM `4.10.3112.0` (`linux_arm64`, with `DEVECO_SDK_HOME` sourced):
 
 ```text
+File     : /path/to/libwidevinecdm.orig.so (20041928 bytes, sha256=46a70f3a...ea4da3c)
+Registry : KNOWN 4.10.3112.0 (orig)
 DT_NEEDED (6):
-  - libdl.so.2
-  - libpthread.so.0
-  - libm.so.6
-  - libgcc_s.so.1
-  - libc.so.6
-  - ld-linux-aarch64.so.1
+  - libdl.so.2 -> libwvs.so
+  - libpthread.so.0 -> libwvs.so
+  - libm.so.6 -> libc.so
+  - libgcc_s.so.1 -> libwvs.so
+  - libc.so.6 -> libc.so
+  - ld-linux-aarch64.so.1 -> libwvs.so
 R_AARCH64_IRELATIVE (4):
-  - file_off=... got=... resolver=0x11f0ec0 (known fallback -> 0xe56f5c)
-  - file_off=... got=... resolver=0x11f0e5c (known fallback -> 0xe56f5c)
-  - file_off=... got=... resolver=0x11f0df8 (known fallback -> 0xe56f5c)
-  - file_off=... got=... resolver=0x11f2acc (known fallback -> 0x11f2b50)
+  - sec=.rela.dyn file_off=0x1ef10 got=0x132bf30 resolver=0x11f0ec0 (pinned -> 0xe56f5c; auto -> 0xe56f5c [bti c]; MATCH)
+  - sec=.rela.dyn file_off=0x1ef28 got=0x132bf38 resolver=0x11f0e5c (pinned -> 0xe56f5c; auto -> 0xe56f5c [bti c]; MATCH)
+  - sec=.rela.dyn file_off=0x1ef40 got=0x132bf40 resolver=0x11f0df8 (pinned -> 0xe56f5c; auto -> 0xe56f5c [bti c]; MATCH)
+  - sec=.rela.dyn file_off=0x1ef58 got=0x132bf48 resolver=0x11f2acc (pinned -> 0x11f2b50; auto -> 0x11f2b50 [bti c]; MATCH)
+Symbol audit (179 UND dynamic symbols; shim=built-in KNOWN_WVS_EXPORTS):
+  OHOS libc.so: .../openharmony/native/sysroot/usr/lib/aarch64-linux-ohos/libc.so
+  Covered: 149 via OHOS libc.so, 22 via libwvs.so (+ 1 ABI override: strerror_r@GLIBC_2.17)
+  PASS: 100% of non-weak UND symbols satisfied by libwvs.so + OHOS libc.so.
 ```
 
 ---
 
 ## 2. Patching `libwidevinecdm.so` In-Place
 
+For reproducible CI/release builds locked to a verified SHA-256 in [`scripts/cdm_versions.json`](../scripts/cdm_versions.json):
+
 ```bash
 python3 scripts/patch_cdm.py \
+  --strict-known --require-version 4.10.3112.0 \
   /path/to/libwidevinecdm.orig.so \
   /path/to/your-app/entry/libs/arm64-v8a/libwidevinecdm.so
 ```
 
-The script automatically runs `--verify` on the output and prints both input and output SHA-256 hashes.
+The script automatically runs `--verify` (including dynamic symbol coverage against `libwvs.so` and auto-detected `$DEVECO_SDK_HOME/.../libc.so`) and verifies exact `patched_sha256` parity for known versions.
 
 ### Adapting to Newer CDM Versions
 
-If a newer `linux_arm64` CDM version reports unknown `R_AARCH64_IRELATIVE` resolver addresses:
+When Google ships a newer `linux_arm64` Widevine CDM build:
 
-1. Disassemble each reported resolver virtual address with `llvm-objdump -d --start-address=0x<RESOLVER> --stop-address=0x<RESOLVER+0x80> libwidevinecdm.orig.so`.
-2. Each ARM MTE IFUNC resolver checks hardware MTE capability flags and returns either an MTE-enabled target or a non-MTE baseline function address (often a `bti c; ret` stub or baseline lookup helper).
-3. Pass the verified non-MTE fallback mappings without editing the script:
-
-```bash
-python3 scripts/patch_cdm.py \
-  /path/to/new_cdm.orig.so \
-  /path/to/new_cdm.patched.so \
-  --map 0xRESOLVER1=0xFALLBACK1 \
-  --map 0xRESOLVER2=0xFALLBACK2
-```
+1. Run `--inspect` (with `DEVECO_SDK_HOME` sourced or `--ohos-libc` / `--shim-so` passed) to audit the new binary before touching anything:
+   ```bash
+   python3 scripts/patch_cdm.py --inspect --emit-lock-entry /path/to/new_cdm.orig.so
+   ```
+2. `patch_cdm.py` includes a **pure-Python AArch64 static IFUNC evaluator** that evaluates each `R_AARCH64_IRELATIVE` resolver under both legacy (`hwcap = 0`) and `_IFUNC_ARG_HWCAP` (`hwcap = 0, hwcap2 = 0`) baseline vectors, verifies both paths return the exact same executable (`PF_X`) target address, and checks every undefined dynamic symbol (`UND`) against `libwvs.so` + OHOS `libc.so`.
+3. If the symbol audit reports any newly imported `GLOBAL` glibc symbol not present in OHOS `libc.so`, implement and export it in `native/wv_glibc_shim.c` first.
+4. If a future resolver uses an unsupported AArch64 instruction, disassemble it with `llvm-objdump -d --start-address=0x<RESOLVER> --stop-address=0x<RESOLVER+0x80> new_cdm.orig.so` and supply explicit overrides:
+   ```bash
+   python3 scripts/patch_cdm.py \
+     /path/to/new_cdm.orig.so \
+     /path/to/new_cdm.patched.so \
+     --map 0xRESOLVER1=0xFALLBACK1 \
+     --map 0xRESOLVER2=0xFALLBACK2 \
+     --emit-lock-entry
+   ```
+5. After confirming playback on device, append the printed JSON snippet to [`scripts/cdm_versions.json`](../scripts/cdm_versions.json) so downstream builds can pin it via `--strict-known`.
 
 ---
 
@@ -114,12 +128,13 @@ After running `hvigorw assembleHap`, verify the packaged native libraries and co
 ```bash
 python3 scripts/verify_hap_cdm.py \
   entry/build/default/outputs/default/entry-default-unsigned.hap \
-  --patched-cdm /path/to/libwidevinecdm.patched.so
+  --patched-cdm /path/to/libwidevinecdm.patched.so \
+  --strict-known
 ```
 
 A healthy HAP reports:
-- `libs/arm64-v8a/libwidevinecdm.so` — exact SHA-256 match, `DT_NEEDED` contains only `libwvs.so` (first) and `libc.so`, `R_AARCH64_IRELATIVE` count = `0`.
-- `libs/arm64-v8a/libwvs.so` — present.
+- `libs/arm64-v8a/libwidevinecdm.so` — exact SHA-256 match (and registry match under `--strict-known`), `DT_NEEDED` contains only `libwvs.so` (first) and `libc.so`, `R_AARCH64_IRELATIVE` count = `0`.
+- `libs/arm64-v8a/libwvs.so` — present, and its actual exported `.dynsym` symbols + OHOS `libc.so` satisfy 100% of non-weak `UND` symbols in `libwidevinecdm.so` (including GNU `strerror_r`).
 - `libs/arm64-v8a/libwidevine_player.so` — present.
 
 ---

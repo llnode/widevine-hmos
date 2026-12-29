@@ -19,9 +19,11 @@
 
 HarmonyOS NEXT runs on an `aarch64-linux-ohos` musl userspace where desktop Linux `libwidevinecdm.so` cannot be loaded directly via `dlopen`. `widevine-hmos` solves both the **binary compatibility / deployment layer** and the **full native 1080p media pipeline**:
 
-1. **In-Place ELF Compatibility Patcher (`scripts/patch_cdm.py`)**
-   - Rewrites the 6 versioned glibc `DT_NEEDED` entries in `.dynstr` in-place to `libwvs.so` / `libc.so` (HarmonyOS HAP libraries must end in `.so` without version suffixes).
-   - Converts the 4 ARM MTE `R_AARCH64_IRELATIVE` (IFUNC, type `1032`) relocations in `.rela.dyn` to `R_AARCH64_RELATIVE` (type `1027`) targeting verified non-MTE baseline routines (OHOS `third_party_musl` `ldso` does not implement `REL_IRELATIVE`).
+1. **In-Place ELF Compatibility Patcher & Auditor (`scripts/patch_cdm.py` + `scripts/cdm_versions.json`)**
+   - Pins verified `linux_arm64` CDM metadata & SHA-256 hashes in [`scripts/cdm_versions.json`](scripts/cdm_versions.json) (`--strict-known` / `--require-version`) **without** distributing any proprietary binaries.
+   - Rewrites glibc `DT_NEEDED` entries in `.dynstr` in-place to `libwvs.so` / `libc.so` (HarmonyOS HAP libraries must end in `.so` without version suffixes) and automatically reorders `.dynamic` `DT_NEEDED` slots if a newer glibc-2.34+ CDM places `libc.so.6` ahead of `libwvs.so`.
+   - Converts `R_AARCH64_IRELATIVE` (IFUNC, type `1032`) relocations in `.rela.dyn` / `.rela.plt` to `R_AARCH64_RELATIVE` (type `1027`) targeting verified non-MTE baseline routines — via pinned registry entries, explicit `--map`, or a built-in pure-Python AArch64 static IFUNC resolver evaluator for newer CDM releases.
+   - Audits all undefined dynamic symbols (`UND`) against `libwvs.so` and OHOS NDK `libc.so` so newly added upstream glibc imports are caught at patch/HAP-verify time instead of failing at device `dlopen()`.
    - Strictly in-place: **zero section, offset, or code-byte shifts**.
 2. **Minimal glibc-2.17 Compatibility Shim (`native/wv_glibc_shim.c` → `libwvs.so`)**
    - Supplies the 13 missing `GLIBC_2.17` symbols (`__ctype_b_loc`, `__xstat64`, `__isoc99_sscanf`, `__register_atfork`, `pthread_getaffinity_np`, `strtoll_l`, `__libc_stack_end`, etc.).
@@ -82,8 +84,10 @@ widevine-hmos/
 │   ├── cdm/                             # Chromium BSD-3-Clause CDM interface headers
 │   └── types/libwidevine_player/        # TypeScript declarations & oh-package.json5
 ├── scripts/
-│   ├── patch_cdm.py                     # In-place ELF patcher (--inspect / --verify / --map)
-│   └── verify_hap_cdm.py                # Verifies unstripped CDM SHA-256 & ELF inside a .hap
+│   ├── cdm_versions.json                # Pinned known-good CDM SHA-256 & IRELATIVE metadata (no binaries)
+│   ├── patch_cdm.py                     # In-place ELF patcher, AArch64 IFUNC auto-resolver & symbol auditor
+│   ├── verify_hap_cdm.py                # Verifies unstripped CDM SHA-256, ELF & in-HAP libwvs.so symbol coverage
+│   └── test_patch_cdm.py                # Pure-Python synthetic ELF unit tests for patch_cdm.py
 ├── examples/harmonyos/
 │   ├── build-profile.json5.snippet      # Mandatory strip:false + arm64-v8a Hvigor config
 │   ├── module.json5.snippet             # INTERNET permission & oh-package.json5 wiring
@@ -102,11 +106,16 @@ widevine-hmos/
 Extract the official `linux_arm64` `libwidevinecdm.so` (tested with `4.10.3112.0`), then patch and verify it in-place:
 
 ```bash
-# Inspect DT_NEEDED and R_AARCH64_IRELATIVE entries without modifying
+# Inspect DT_NEEDED, R_AARCH64_IRELATIVE auto-resolution, registry match & UND symbol coverage
 python3 scripts/patch_cdm.py --inspect /path/to/libwidevinecdm.orig.so
 
-# Patch in-place for HarmonyOS NEXT (outputs SHA-256 and runs automatic verification)
-python3 scripts/patch_cdm.py /path/to/libwidevinecdm.orig.so entry/libs/arm64-v8a/libwidevinecdm.so
+# Reproducible locked build: enforce pinned SHA-256 from scripts/cdm_versions.json
+python3 scripts/patch_cdm.py --strict-known --require-version 4.10.3112.0 \
+  /path/to/libwidevinecdm.orig.so entry/libs/arm64-v8a/libwidevinecdm.so
+
+# Or patch a newer upstream linux_arm64 CDM (auto-resolves AArch64 IFUNC fallbacks + audits symbols)
+python3 scripts/patch_cdm.py --emit-lock-entry \
+  /path/to/libwidevinecdm.orig.so entry/libs/arm64-v8a/libwidevinecdm.so
 ```
 
 ### 2. Wire into a HarmonyOS NEXT Module
@@ -121,7 +130,8 @@ python3 scripts/patch_cdm.py /path/to/libwidevinecdm.orig.so entry/libs/arm64-v8
 
 ```bash
 python3 scripts/verify_hap_cdm.py /path/to/entry-default-unsigned.hap \
-  --patched-cdm entry/libs/arm64-v8a/libwidevinecdm.so
+  --patched-cdm entry/libs/arm64-v8a/libwidevinecdm.so \
+  --strict-known
 ```
 
 ### 3. Standalone NDK Cross-Compilation Check (macOS / Linux)
