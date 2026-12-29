@@ -1,0 +1,27 @@
+# Build outputs & CMake intermediates
+build/
+.cxx/
+.hvigor/
+oh_modules/
+*.o
+*.a
+*.so
+*.so.*
+*.hap
+*.app
+*.hsp
+*.har
+
+# Never commit proprietary Widevine CDM binaries or Chrome packages
+*widevinecdm*
+*.deb
+*.crx
+*.zip
+*.tar.gz
+
+# OS / IDE metadata
+.DS_Store
+.idea/
+.vscode/
+__pycache__/
+*.pyc

@@ -1,0 +1,17 @@
+// 1. entry/src/main/module.json5 — add INTERNET permission for librcp_c HTTP Range streaming
+{
+  "module": {
+    "requestPermissions": [
+      {
+        "name": "ohos.permission.INTERNET"
+      }
+    ]
+  }
+}
+
+// 2. entry/oh-package.json5 — register NAPI type declarations for ArkTS
+{
+  "dependencies": {
+    "libwidevine_player.so": "file:./src/main/cpp/types/libwidevine_player"
+  }
+}

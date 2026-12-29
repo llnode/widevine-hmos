@@ -1,0 +1,6 @@
+{
+  "name": "libwidevine_player.so",
+  "types": "./index.d.ts",
+  "version": "1.0.0",
+  "description": "HarmonyOS NEXT C++17 1080p Widevine CDM v10 + GLES3 + OHAudio native playback engine"
+}

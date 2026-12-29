@@ -1,0 +1,157 @@
+# Deployment & Verification Guide / 部署与验证指南
+
+This guide walks through obtaining and patching your own `libwidevinecdm.so`, integrating `widevine-hmos` into a HarmonyOS NEXT HAP, and verifying packaging integrity before deploying to a device.
+
+---
+
+## 1. Obtaining `libwidevinecdm.so` (User-Supplied)
+
+`widevine-hmos` does **not** ship `libwidevinecdm.so`. Obtain an official **Linux AArch64 (`linux_arm64`)** Widevine CDM binary (e.g., extracted from an official Linux ARM64 Chromium/Chrome or Widevine component distribution).
+
+Inspect the binary first to confirm architecture and relocations:
+
+```bash
+python3 scripts/patch_cdm.py --inspect /path/to/libwidevinecdm.orig.so
+```
+
+Expected output for Widevine CDM `4.10.3112.0` (`linux_arm64`):
+
+```text
+DT_NEEDED (6):
+  - libdl.so.2
+  - libpthread.so.0
+  - libm.so.6
+  - libgcc_s.so.1
+  - libc.so.6
+  - ld-linux-aarch64.so.1
+R_AARCH64_IRELATIVE (4):
+  - file_off=... got=... resolver=0x11f0ec0 (known fallback -> 0xe56f5c)
+  - file_off=... got=... resolver=0x11f0e5c (known fallback -> 0xe56f5c)
+  - file_off=... got=... resolver=0x11f0df8 (known fallback -> 0xe56f5c)
+  - file_off=... got=... resolver=0x11f2acc (known fallback -> 0x11f2b50)
+```
+
+---
+
+## 2. Patching `libwidevinecdm.so` In-Place
+
+```bash
+python3 scripts/patch_cdm.py \
+  /path/to/libwidevinecdm.orig.so \
+  /path/to/your-app/entry/libs/arm64-v8a/libwidevinecdm.so
+```
+
+The script automatically runs `--verify` on the output and prints both input and output SHA-256 hashes.
+
+### Adapting to Newer CDM Versions
+
+If a newer `linux_arm64` CDM version reports unknown `R_AARCH64_IRELATIVE` resolver addresses:
+
+1. Disassemble each reported resolver virtual address with `llvm-objdump -d --start-address=0x<RESOLVER> --stop-address=0x<RESOLVER+0x80> libwidevinecdm.orig.so`.
+2. Each ARM MTE IFUNC resolver checks hardware MTE capability flags and returns either an MTE-enabled target or a non-MTE baseline function address (often a `bti c; ret` stub or baseline lookup helper).
+3. Pass the verified non-MTE fallback mappings without editing the script:
+
+```bash
+python3 scripts/patch_cdm.py \
+  /path/to/new_cdm.orig.so \
+  /path/to/new_cdm.patched.so \
+  --map 0xRESOLVER1=0xFALLBACK1 \
+  --map 0xRESOLVER2=0xFALLBACK2
+```
+
+---
+
+## 3. Integrating into a HarmonyOS NEXT Project
+
+### 3.1 File Placement
+
+```text
+your-app/entry/
+├── build-profile.json5                  # strip: false + arm64-v8a
+├── oh-package.json5                     # libwidevine_player.so types dependency
+├── libs/arm64-v8a/
+│   └── libwidevinecdm.so                # Patched, unstripped CDM (gitignored!)
+└── src/main/
+    ├── module.json5                     # ohos.permission.INTERNET
+    └── cpp/                             # Contents of widevine-hmos/native/
+        ├── CMakeLists.txt
+        ├── wv_glibc_shim.c
+        ├── wv_cdm_host.hpp
+        ├── mp4_cenc_demuxer.hpp
+        ├── gles_yuv_renderer.hpp
+        ├── audio_engine.hpp
+        ├── rcp_fetcher.hpp
+        ├── widevine_player_napi.cpp
+        ├── cdm/
+        └── types/libwidevine_player/
+```
+
+### 3.2 Mandatory `entry/build-profile.json5` Settings
+
+See [`examples/harmonyos/build-profile.json5.snippet`](../examples/harmonyos/build-profile.json5.snippet). The single most important setting is:
+
+```json5
+"nativeLib": {
+  "debugSymbol": {
+    "strip": false
+  }
+}
+```
+
+> [!WARNING]
+> If `strip` is left at its default (`true`), Hvigor runs `llvm-strip` over `entry/libs/arm64-v8a/libwidevinecdm.so`, which breaks Widevine CDM's internal integrity checks at runtime.
+
+### 3.3 Recommended Out-of-Tree / Clean Build Practice
+
+Keep `libwidevinecdm.so`, `.hvigor/`, `oh_modules/`, and CMake build directories out of version control (`.gitignore` already ignores `*widevinecdm*`, `*.so`, and `*.hap`). Copy the patched CDM into your build staging directory at build time.
+
+---
+
+## 4. Verifying the Built HAP
+
+After running `hvigorw assembleHap`, verify the packaged native libraries and confirm `libwidevinecdm.so` was **not** stripped or modified:
+
+```bash
+python3 scripts/verify_hap_cdm.py \
+  entry/build/default/outputs/default/entry-default-unsigned.hap \
+  --patched-cdm /path/to/libwidevinecdm.patched.so
+```
+
+A healthy HAP reports:
+- `libs/arm64-v8a/libwidevinecdm.so` — exact SHA-256 match, `DT_NEEDED` contains only `libwvs.so` (first) and `libc.so`, `R_AARCH64_IRELATIVE` count = `0`.
+- `libs/arm64-v8a/libwvs.so` — present.
+- `libs/arm64-v8a/libwidevine_player.so` — present.
+
+---
+
+## 5. Standalone CMake Cross-Compilation (CI / Local Sanity Check)
+
+You can compile `libwvs.so` and `libwidevine_player.so` with the HarmonyOS NDK without building a full HAP:
+
+```bash
+source "$HOME/Library/Developer/HarmonyOS/command-line-tools/env.sh"
+
+cmake -S native -B /tmp/widevine-hmos-build -G Ninja \
+  -DCMAKE_TOOLCHAIN_FILE="$DEVECO_SDK_HOME/default/openharmony/native/build/cmake/ohos.toolchain.cmake" \
+  -DOHOS_ARCH=arm64-v8a \
+  -DOHOS_STL=c++_shared \
+  -DHMS_NATIVE_SYSROOT="$DEVECO_SDK_HOME/default/hms/native/sysroot"
+
+cmake --build /tmp/widevine-hmos-build
+```
+
+Inspect exported shim symbols with `llvm-nm -D /tmp/widevine-hmos-build/libwvs.so` to verify `strerror_r`, `__ctype_b_loc`, `__xstat64`, `__udivti3`, and `_Unwind_*` are all globally exported (`T` / `D`).
+
+---
+
+## 6. Troubleshooting / 常见问题排查
+
+| Symptom | Root Cause | Fix |
+|---|---|---|
+| `dlopen libwidevinecdm.so` fails with relocation error (`type 1032`) | Unpatched `R_AARCH64_IRELATIVE` entries in `.rela.dyn` | Run `scripts/patch_cdm.py` and verify `R_AARCH64_IRELATIVE count: 0` |
+| `SIGSEGV` at `0x0` inside `libwidevinecdm.so` (`ldrb w8, [x0]`) | OHOS musl XSI `strerror_r` resolved ahead of `libwvs.so` | Ensure `libwvs.so` is loaded with `RTLD_GLOBAL` first and precedes `libc.so` in `DT_NEEDED` |
+| `dlopen` missing `_Unwind_*` or `__udivti3` | Linker dropped archive symbols from `libwvs.so` | Keep the `-Wl,--export-dynamic-symbol=...` link flags in `native/CMakeLists.txt` |
+| `CreateCdmInstance` / `Initialize` fails or rejects license silently | Hvigor stripped `libwidevinecdm.so` during HAP packaging | Set `nativeLib.debugSymbol.strip = false` and re-check with `scripts/verify_hap_cdm.py` |
+| Video plays smoothly but zero audio (`OH_AudioCodec` error `-8`) | `OH_MD_KEY_AAC_IS_ADTS` set to `0` (`aac_latm` mismatch) | Keep `OH_MD_KEY_AAC_IS_ADTS = 1` + `OH_MD_KEY_CODEC_CONFIG` (`esds` AudioSpecificConfig) |
+| Audio plays at half speed / wrong pitch on HE-AAC streams | `OH_AudioRenderer` remained at 24 kHz core rate after SBR decoded 48 kHz | Handled automatically by `AudioEngine::OnCodecStreamChanged` + first-output `GetOutputDescription` check |
+| Video appears stretched or squashed | `XComponent` size or `surfaceWidth`/`surfaceHeight` mismatch | Compute `XComponent` dimensions from `videoWidth / videoHeight` and pass `uiCtx.vp2px()` dimensions to `setSurface()` |

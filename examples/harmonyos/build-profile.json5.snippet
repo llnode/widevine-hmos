@@ -1,0 +1,25 @@
+// entry/build-profile.json5
+// Critical settings for packaging libwidevinecdm.so + libwvs.so + libwidevine_player.so
+{
+  "apiType": "stageMode",
+  "buildOption": {
+    "externalNativeOptions": {
+      "path": "./src/main/cpp/CMakeLists.txt",
+      "arguments": "-DOHOS_STL=c++_shared",
+      "cppFlags": "",
+      "abiFilters": ["arm64-v8a"]
+    },
+    "nativeLib": {
+      "debugSymbol": {
+        // CRITICAL: Never strip libwidevinecdm.so; stripping breaks Widevine's
+        // internal binary integrity/signature checks at runtime.
+        "strip": false
+      }
+    }
+  },
+  "targets": [
+    {
+      "name": "default"
+    }
+  ]
+}
